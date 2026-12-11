@@ -16,8 +16,13 @@ mod hud_virtual;
 mod inspect;
 mod mips;
 mod mods;
+mod native_gym;
+mod native_input;
+mod native_live;
+mod native_pool;
 #[cfg(windows)]
 mod nvprofile;
+mod prompt_rebind;
 mod pieces;
 mod recommend;
 mod run;

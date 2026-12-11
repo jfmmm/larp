@@ -2407,6 +2407,9 @@ pub(super) fn discard_motion() {
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
     crate::mousehook::clear_motion();
+    if crate::native::enabled() {
+        crate::native::clear_motion();
+    }
     reset_look_filter();
 }
 
@@ -3332,6 +3335,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_MOUSEWHEEL => {
+            crate::native::add_wheel(i32::from(((wparam >> 16) as u16) as i16));
             if owns_capture(target) {
                 note_kbm_activity();
                 let delta = ((wparam >> 16) as u16) as i16;
@@ -3413,6 +3417,7 @@ pub fn handle_window_message(
                     note_kbm_activity();
                 }
                 add_raw_motion(dx, dy);
+                crate::native::add_motion(dx, dy);
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
                 }
@@ -4143,6 +4148,42 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
     if let Some(l) = left_drag {
         (left_x, left_y) = l;
+    }
+
+    // Native input: keys and mouse reach the title as themselves, so no
+    // pretend pad. The world map's clicks (`crate::mapmouse`) are the one
+    // thing still sent as pad presses: native input has no map mouse yet.
+    if crate::native::enabled() {
+        let mut pad = PadState::default();
+        let (tab_left, tab_right) = crate::native::shop_tabs();
+        for (pressed, bit) in [
+            (map.a, A),
+            (map.b, B),
+            (map.x, X),
+            (map.left_shoulder || tab_left, LEFT_SHOULDER),
+            (map.right_shoulder || tab_right, RIGHT_SHOULDER),
+            (crate::native::close_aim(), RIGHT_STICK),
+        ] {
+            if pressed {
+                pad.buttons |= bit;
+            }
+        }
+        pad.left_trigger = if map.left_trigger { 1.0 } else { 0.0 };
+        pad.right_trigger = if map.right_trigger { 1.0 } else { 0.0 };
+        // A pad's y is + up.
+        pad.left_y = 0.0 - crate::native::lean();
+        // The title takes no stick from a pad that never pressed a button
+        // (the stand-in, with no controller): a bit it has no button for.
+        if pad.left_y != 0.0 {
+            pad.buttons |= 0x4000;
+        }
+        // The home gym's set: the depth on both triggers, analog (the same bit, or the title takes none).
+        if let Some(depth) = crate::native::gym_triggers() {
+            pad.left_trigger = depth;
+            pad.right_trigger = depth;
+            pad.buttons |= 0x4000;
+        }
+        return pad;
     }
 
     PadState {

@@ -20,6 +20,7 @@
 
 mod extra;
 mod file;
+mod binds;
 mod look;
 mod menu;
 pub mod pause;
@@ -164,6 +165,15 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Switches the `first_person` option off, as F7 does.
+pub(crate) fn first_person_off() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    if let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson) {
+        menu::change(s, o, Some(0));
+    }
+}
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);

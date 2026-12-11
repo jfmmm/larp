@@ -12,6 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -22,6 +23,7 @@ use larp_formats::gfx::{
     self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
 };
 
+mod added;
 #[cfg(windows)]
 mod font;
 #[cfg(windows)]
@@ -182,6 +184,51 @@ pub(crate) struct Glyph {
 /// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
 /// pad binds none of them.
 fn key_label(virtual_key: u8) -> Option<&'static str> {
+    stock_label(virtual_key).or_else(|| native_label(virtual_key, EVERY_KEY.load(Ordering::Relaxed)))
+}
+
+/// The labels native input adds (only once [`add_icons_for_every_key`] was
+/// called, `on`): the wheel, as it numbers it (codes Windows leaves unused),
+/// the numpad and the punctuation keys. Without it prompts are the stock
+/// ones.
+fn native_label(virtual_key: u8, on: bool) -> Option<&'static str> {
+    if !on {
+        return None;
+    }
+    Some(match virtual_key {
+        0x0A => "Wh\u{2191}",
+        0x0B => "Wh\u{2193}",
+        0x60 => "N0",
+        0x61 => "N1",
+        0x62 => "N2",
+        0x63 => "N3",
+        0x64 => "N4",
+        0x65 => "N5",
+        0x66 => "N6",
+        0x67 => "N7",
+        0x68 => "N8",
+        0x69 => "N9",
+        0x6A => "N*",
+        0x6B => "N+",
+        0x6D => "N-",
+        0x6E => "N.",
+        0x6F => "N/",
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
+        _ => return None,
+    })
+}
+
+fn stock_label(virtual_key: u8) -> Option<&'static str> {
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const DIGITS: &str = "0123456789";
     Some(match virtual_key {
@@ -433,6 +480,32 @@ fn resolve_slot(
     }
 }
 
+/// Whether every one of `controls` is a D-pad direction with its arrow key
+/// bound: a picture of several then shows the arrows, not a key one of them
+/// is also on (minimap on Z).
+fn arrows_bound(bound: Option<&[(PadControl, Vec<u8>)]>, controls: &[PadControl]) -> bool {
+    bound.is_some_and(|bound| {
+        controls.iter().all(|&control| {
+            arrow_key(control).is_some_and(|arrow| {
+                bound
+                    .iter()
+                    .any(|(bound_to, keys)| *bound_to == control && keys.contains(&arrow))
+            })
+        })
+    })
+}
+
+/// The arrow key of a D-pad direction.
+fn arrow_key(control: PadControl) -> Option<u8> {
+    Some(match control {
+        PadControl::Up => VK_UP,
+        PadControl::Down => VK_DOWN,
+        PadControl::Left => VK_LEFT,
+        PadControl::Right => VK_RIGHT,
+        _ => return None,
+    })
+}
+
 /// Resolves a multi-control prompt (`controls.len() >= 2`) into its split
 /// directional layout, mapping both `PAD` (`[Up, Down, Left, Right]`) and
 /// stick groups (`[Up, Left, Down, Right]`) onto physical directions.
@@ -440,11 +513,26 @@ fn multi_layout_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
 ) -> Option<MultiLayout> {
+    multi_layout(bound, controls, EVERY_KEY.load(Ordering::Relaxed))
+}
+
+/// [`multi_layout_for`], with native input's keys (`native`) or the stock ones:
+/// only native input prefers the arrows ([`arrows_bound`]).
+fn multi_layout(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    controls: &[PadControl],
+    native: bool,
+) -> Option<MultiLayout> {
     use PadControl as C;
+    let arrows = native && arrows_bound(bound, controls);
+    let slot_of = |control: PadControl| match arrow_key(control).filter(|_| arrows) {
+        Some(arrow) => key_label(arrow).map(SlotInput::Key),
+        None => resolve_slot(bound, control),
+    };
     match controls {
         [a, b] => {
-            let sa = resolve_slot(bound, *a)?;
-            let sb = resolve_slot(bound, *b)?;
+            let sa = slot_of(*a)?;
+            let sb = slot_of(*b)?;
             let vertical = matches!(
                 (a, b),
                 (C::Up, C::Down)
@@ -460,7 +548,7 @@ fn multi_layout_for(
         [_, _, _, _] => {
             let (mut up, mut left, mut down, mut right) = (None, None, None, None);
             for &control in controls {
-                let slot = resolve_slot(bound, control)?;
+                let slot = slot_of(control)?;
                 match control {
                     C::Up | C::LeftStickUp | C::RightStickUp => up = Some(slot),
                     C::Left | C::LeftStickLeft | C::RightStickLeft => left = Some(slot),
@@ -719,6 +807,97 @@ fn render_multi_icon(
         }
         _ => None,
     }
+}
+
+/// For a control's icon whose cap was drawn with a key that is no longer the
+/// control's first in `now`: the added icon of the new key.
+pub fn moved_icon(number: u32, now: &[(PadControl, Vec<u8>)]) -> Option<u32> {
+    if !ADDED.load(Ordering::Relaxed) {
+        return None;
+    }
+    new_key(BOUND_KEYS.get()?, now, controls(number)?).map(|key| ADDED_FROM + u32::from(key))
+}
+
+/// The key [`moved_icon`] shows, for an icon of the one control in `of`.
+fn new_key(drawn: &[(PadControl, Vec<u8>)], now: &[(PadControl, Vec<u8>)], of: &[PadControl]) -> Option<u8> {
+    let &[control] = of else { return None };
+    let first = |keys: &[(PadControl, Vec<u8>)]| {
+        keys.iter()
+            .filter(|(bound_to, _)| *bound_to == control)
+            .flat_map(|(_, keys)| keys)
+            .copied()
+            .find(|&key| key_label(key).is_some())
+    };
+    let key = first(now)?;
+    (first(drawn) != Some(key)).then_some(key)
+}
+
+/// The number of the icon whose key cap shows `virtual_key` and nothing else:
+/// what a prompt can be given for an action that is on a key of its own
+/// instead of its controller button's. `None` when no button is on that key.
+pub fn icon_showing(virtual_key: u8) -> Option<u32> {
+    icon_among(BOUND_KEYS.get().map(Vec::as_slice), virtual_key)
+}
+
+/// [`icon_showing`] with the bound keys given.
+fn icon_among(bound: Option<&[(PadControl, Vec<u8>)]>, virtual_key: u8) -> Option<u32> {
+    let wanted = key_label(virtual_key)?;
+    ICONS
+        .iter()
+        .filter(|(_, controls)| controls.len() == 1)
+        .find(|(_, controls)| labels_for(bound, controls).is_some_and(|l| l == [wanted]))
+        .map(|&(number, _)| number)
+}
+
+/// The number of the added icon of virtual key `k` is this plus `k`, above
+/// every number the title's movie has.
+const ADDED_FROM: u32 = 0x100;
+
+/// Whether the movie last drawn as key caps got an icon for every key.
+static ADDED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the movie is to get an icon for every key.
+static EVERY_KEY: AtomicBool = AtomicBool::new(false);
+
+/// Has the key cap movie get an icon for every key, which native input needs:
+/// its actions can be on any key. Called before the hook is placed.
+pub fn add_icons_for_every_key() {
+    EVERY_KEY.store(true, Ordering::Relaxed);
+}
+
+/// The number of an icon whose key cap shows `virtual_key`: the key's own
+/// added one, else one of a button on that key ([`icon_showing`]).
+pub fn icon_for_key(virtual_key: u8) -> Option<u32> {
+    match key_label(virtual_key) {
+        Some(_) if ADDED.load(Ordering::Relaxed) => Some(ADDED_FROM + u32::from(virtual_key)),
+        _ => icon_showing(virtual_key),
+    }
+}
+
+/// `movie` with an icon of its own for each key that has a label; a mouse
+/// button's is the mouse with that button black (an added icon has two colours).
+fn add_key_icons(movie: &[u8], glyphs: &HashMap<char, Glyph>) -> Result<Vec<u8>, &'static str> {
+    let icons: Vec<added::NewIcon> = (1..=0xFEu8)
+        .filter_map(|key| {
+            let number = ADDED_FROM + u32::from(key);
+            if let Some(button) = mouse_icons::MouseButton::from_virtual_key(key) {
+                let cell = f64::from(CELL_TWIPS);
+                let mouse = mouse_icons::composite_in_box(button, [0.0, 0.0, cell, cell]);
+                return Some(added::NewIcon {
+                    number,
+                    cap: mouse.white_underlay,
+                    label: mouse.black_frame,
+                });
+            }
+            let label = label(&[key_label(key)?], glyphs)?;
+            Some(added::NewIcon {
+                number,
+                cap: vec![cap()],
+                label,
+            })
+        })
+        .collect();
+    added::add_icons(movie, &icons).map(|(movie, _)| movie)
 }
 
 /// The key cap: a rounded square, clockwise.
@@ -992,6 +1171,15 @@ fn key_caps_with_bound(
             }
         }
     }
+    if EVERY_KEY.load(Ordering::Relaxed) {
+        for character in (1..=0xFEu8).filter_map(key_label).flat_map(str::chars) {
+            if asked.insert(character)
+                && let Some(found) = glyph(character)
+            {
+                glyphs.insert(character, found);
+            }
+        }
+    }
     let mut bodies: Vec<ShapeBody> = Vec::new();
     for (number, shapes) in &icons {
         let Some(icon_controls) = controls(*number) else {
@@ -1043,7 +1231,22 @@ fn key_caps_with_bound(
     if bodies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
-    movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+    let drawn = movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)?;
+    if !EVERY_KEY.load(Ordering::Relaxed) {
+        return Ok(drawn);
+    }
+    Ok(match add_key_icons(&drawn, &glyphs) {
+        Ok(with_keys) => {
+            ADDED.store(true, Ordering::Relaxed);
+            tracing::info!(bytes = with_keys.len(), "prompts: an icon of its own added for every key");
+            with_keys
+        }
+        Err(why) => {
+            ADDED.store(false, Ordering::Relaxed);
+            tracing::info!(why, "prompts: no icons added for single keys");
+            drawn
+        }
+    })
 }
 
 /// The start of the class name of each icon of the title's icon movie; the
@@ -1474,6 +1677,23 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_key_of_an_actions_own_has_the_icon_of_the_button_on_that_key() {
+        use super::icon_among;
+        let bound = [
+            (PadControl::B, vec![0x11, 0x08]),
+            (PadControl::RightShoulder, vec![b'Q']),
+            (PadControl::Y, vec![b'E']),
+        ];
+        // Left Ctrl, as the bindings by action name give it.
+        assert_eq!(icon_among(Some(&bound), 0xA2), Some(31));
+        assert_eq!(icon_among(Some(&bound), b'Q'), Some(36));
+        assert_eq!(icon_among(Some(&bound), b'E'), Some(33));
+        // A button's second key is not on its cap, and no button is on H.
+        assert_eq!(icon_among(Some(&bound), 0x08), None);
+        assert_eq!(icon_among(Some(&bound), b'H'), None);
+    }
+
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
@@ -1485,7 +1705,16 @@ mod tests {
         DEFINE_SHAPE_3, PLACE_OBJECT_3, SHOW_FRAME, icon_movie, known_icons, mask, parts, picture,
         place, tag,
     };
-    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label, new_key};
+
+    #[test]
+    fn only_a_changed_first_key_moves_an_icon() {
+        use PadControl as C;
+        let drawn = [(C::A, vec![0x20])];
+        assert_eq!(new_key(&drawn, &[(C::A, vec![b'J'])], &[C::A]), Some(b'J'));
+        assert_eq!(new_key(&drawn, &[(C::A, vec![0x20, b'J'])], &[C::A]), None);
+        assert_eq!(new_key(&drawn, &[], &[C::A]), None);
+    }
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
@@ -1827,8 +2056,22 @@ mod tests {
 
         key_caps(&icon_movie(&known_icons()), &counting).unwrap();
 
-        // Arrows 4, letters 16, "Esc" and "Tab" 5 more, Enter and Backspace 2.
+        // Native input off: only the buttons' labels, as in the stock build
+        // (arrows 4, letters 16, "Esc" and "Tab" 5 more, Enter and Backspace 2).
         assert_eq!(asked.get(), 27);
+    }
+
+    #[test]
+    fn native_inputs_extra_labels_exist_only_when_it_is_on() {
+        use super::native_label;
+        for key in [0x0A, 0x60, 0x6F, 0xBA, 0xDC, 0xDE] {
+            assert!(native_label(key, true).is_some(), "{key:#x}");
+            assert_eq!(native_label(key, false), None, "{key:#x}");
+        }
+        assert_eq!(native_label(b'Q', true), None);
+        // Off in these tests, as in a build without native input.
+        assert_eq!(key_label(0x60), None);
+        assert_eq!(key_label(b'Q'), Some("Q"));
     }
 
     #[test]
@@ -1840,6 +2083,20 @@ mod tests {
         assert_eq!(key_label(b'Q'), Some("Q"));
         assert_eq!(key_label(0x70), Some("F1"));
         assert_eq!(key_label(0xFF), None);
+    }
+
+    #[test]
+    fn a_picture_of_several_directions_shows_the_arrows() {
+        use super::{MultiLayout, SlotInput, VK_DOWN, VK_UP, labels_for, multi_layout};
+        let both = [PadControl::Up, PadControl::Down];
+        let keys = |up, down| Some(MultiLayout::Vertical2([SlotInput::Key(up), SlotInput::Key(down)]));
+        let bound = [(PadControl::Up, vec![VK_UP]), (PadControl::Down, vec![b'Z', VK_DOWN])];
+        assert_eq!(multi_layout(Some(&bound), &both, true), keys("\u{2191}", "\u{2193}"));
+        // Without native input, each control's first key, as ever.
+        assert_eq!(multi_layout(Some(&bound), &both, false), keys("\u{2191}", "Z"));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::Down]), Some(vec!["Z"]));
+        let moved = [(PadControl::Up, vec![b'U']), (PadControl::Down, vec![b'Z'])];
+        assert_eq!(multi_layout(Some(&moved), &both, true), keys("U", "Z"));
     }
 
     #[test]

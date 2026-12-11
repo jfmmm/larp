@@ -20,7 +20,7 @@ use larp_game::settings::{Page, When};
 
 use crate::modules::gameinput::mouse;
 
-use super::State;
+use super::{State, binds};
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
 
 /// Where the cursor is in the new look.
@@ -31,6 +31,11 @@ pub(super) struct Place {
     row: Vec<usize>,
     /// Per tab, the list's vertical offset in the 1920 × 1080 reference layout.
     scroll: Vec<f32>,
+    /// The group of key bindings that is open (an index into
+    /// `super::binds::SECTIONS`); none: the list of groups.
+    group: Option<usize>,
+    /// The row of that list to go back to.
+    group_row: usize,
     /// Asking whether to reset the tab's options to their defaults.
     ask_reset: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
@@ -64,6 +69,10 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving.
     KeyboardDriving,
+    /// A key binding (an index into `super::binds::rows`).
+    Bind(usize),
+    /// A group of key bindings to open (an index into `super::binds::SECTIONS`).
+    Group(usize),
 }
 
 struct Section {
@@ -229,11 +238,34 @@ fn tabs(s: &State) -> Vec<Tab> {
     for (name, items) in UNTESTED_TABS.iter().zip(untested) {
         tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
     }
+    // The key bindings tab is native input's (`LARP_NATIVE_INPUT=1`).
+    if binds::native_file().is_some() {
+        let keys = key_tab(s.menu.look.group);
+        let after = tabs.iter().position(|t| t.name == "look.tab.controls").map_or(tabs.len(), |i| i + 1);
+        tabs.insert(after, keys);
+    }
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
     }
     tabs.retain(|t| !t.sections.is_empty());
     tabs
+}
+
+/// The "Key bindings" tab: the list of groups, or the rows of the group
+/// `open`. Rows of one group only (`controls.ini`) are shown without the
+/// list.
+fn key_tab(open: Option<usize>) -> Tab {
+    let list = binds::rows();
+    let of = |group: usize| -> Vec<Item> {
+        let title = binds::SECTIONS[group];
+        list.iter().enumerate().filter(|(_, b)| b.section == title).map(|(i, _)| Item::Bind(i)).collect()
+    };
+    let used: Vec<usize> = (0..binds::SECTIONS.len()).filter(|&g| !of(g).is_empty()).collect();
+    let sections = match open.filter(|g| used.contains(g)).or_else(|| (used.len() == 1).then(|| used[0])) {
+        Some(g) => vec![Section { title: binds::SECTIONS[g], items: of(g) }],
+        None => vec![Section { title: "look.section.keys_groups", items: used.iter().map(|&g| Item::Group(g)).collect() }],
+    };
+    Tab { name: "look.tab.keys", sections }
 }
 
 fn rows(tab: &Tab) -> Vec<Item> {
@@ -297,7 +329,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import | Item::Recommend => {}
+        Item::Restart | Item::Export | Item::Import | Item::Recommend | Item::Bind(_) | Item::Group(_) => {}
     }
 }
 
@@ -321,6 +353,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 {
                     menu::change(s, o, None);
                 }
+            }
+            if list.iter().any(|i| matches!(i, Item::Bind(_) | Item::Group(_))) {
+                s.menu.note = binds::reset_all();
             }
             s.menu.look.ask_reset = false;
         } else if act & BACK != 0 {
@@ -364,6 +399,23 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(&Item::Group(g)) => {
+                if act & (CONFIRM | RIGHT) != 0 {
+                    s.menu.look.group = Some(g);
+                    s.menu.look.group_row = at;
+                    s.menu.look.row[tab] = 0;
+                }
+            }
+            Some(&Item::Bind(i)) => {
+                if let Some(row) = binds::rows().get(i) {
+                    if act & CONFIRM != 0 {
+                        binds::expect_key_for(row);
+                        menu::wait_for_key(s, i);
+                    } else if act & RESET != 0 {
+                        s.menu.note = binds::reset(row);
+                    }
+                }
+            }
             Some(Item::Export) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(super::share::export(s));
@@ -469,7 +521,12 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             None => {}
         }
     } else if act & BACK != 0 {
-        menu::close(s);
+        // Out of a group of key bindings first.
+        if tabs[tab].name == "look.tab.keys" && s.menu.look.group.take().is_some() {
+            s.menu.look.row[tab] = s.menu.look.group_row;
+        } else {
+            menu::close(s);
+        }
     }
 }
 
@@ -480,6 +537,8 @@ enum Control {
     Switch(bool),
     /// One of a list: the value, its place ("2 / 5") and both arrows.
     Choice,
+    /// Keys, each of `values` in a key cap.
+    Keys,
 }
 
 /// A line of the list as it is laid out.
@@ -607,6 +666,8 @@ fn view(s: &mut State) -> View {
     let mut picked = 0;
     let mut n = 0;
     let mut pending_any = false;
+    let key_rows = binds::rows();
+    let waiting = menu::waiting_for_key(s);
     for section in &tabs[tab].sections {
         lines.push(Line::Heading(upper(t(section.title), chinese)));
         for item in &section.items {
@@ -615,6 +676,40 @@ fn view(s: &mut State) -> View {
             }
             n += 1;
             lines.push(match *item {
+                Item::Group(g) => {
+                    let arrow = "\u{203a}".to_owned();
+                    Line::Row {
+                        label: t(binds::SECTIONS[g]).to_owned(),
+                        value: arrow.clone(),
+                        values: vec![arrow],
+                        control: Control::Choice,
+                        dim: false,
+                        pending: false,
+                    }
+                }
+                Item::Bind(i) => {
+                    // The file may have lost lines since the tab was listed.
+                    match key_rows.get(i) {
+                        None => Line::Row {
+                            label: String::new(),
+                            value: t("look.keys.unbound").to_owned(),
+                            values: Vec::new(),
+                            control: Control::Choice,
+                            dim: true,
+                            pending: false,
+                        },
+                        Some(b) => {
+                            let (value, values, control) = if waiting == Some(i) {
+                                (t("look.keys.press").to_owned(), Vec::new(), Control::Choice)
+                            } else if b.keys.is_empty() {
+                                (t("look.keys.unbound").to_owned(), Vec::new(), Control::Choice)
+                            } else {
+                                (String::new(), b.keys.iter().map(|k| binds::cap_text(k)).collect(), Control::Keys)
+                            };
+                            Line::Row { label: b.label.clone(), value, values, control, dim: false, pending: false }
+                        }
+                    }
+                }
                 Item::Style => Line::Row {
                     label: t("look.menu_style.label").to_owned(),
                     value: style_words[usize::from(menu::classic(s))].clone(),
@@ -759,6 +854,28 @@ fn view(s: &mut State) -> View {
         }
     }
     let (help_title, help_text, options, mut notes) = match list.get(at) {
+        Some(&Item::Group(g)) => {
+            // What is in it, with its keys, as far as there is room.
+            const SHOWN: usize = 14;
+            let of: Vec<_> = key_rows.iter().filter(|b| b.section == binds::SECTIONS[g]).collect();
+            let mut notes: Vec<String> = of
+                .iter()
+                .take(SHOWN)
+                .map(|b| {
+                    let keys: Vec<String> = b.keys.iter().map(|k| binds::cap_text(k)).collect();
+                    let keys = if keys.is_empty() { t("look.keys.unbound").to_owned() } else { keys.join(", ") };
+                    format!("\t{}:  {keys}", b.label)
+                })
+                .collect();
+            if of.len() > SHOWN {
+                notes.push(format!("\t+ {}", of.len() - SHOWN));
+            }
+            (t(binds::SECTIONS[g]).to_owned(), t("look.keys.about_group").to_owned(), Vec::new(), notes)
+        }
+        Some(&Item::Bind(i)) => {
+            let row = key_rows.get(i);
+            (row.map(|r| r.label.clone()).unwrap_or_default(), t("look.keys.about_native").to_owned(), Vec::new(), Vec::new())
+        }
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),
@@ -1439,6 +1556,22 @@ fn draw_control(
     let ink = if picked { INK } else if dim { DIM } else { WHITE };
     let chevron_h = geo.s(17.0);
     match control {
+        Control::Keys => {
+            // The first key last drawn: it is the one at the left, and the one a new key replaces.
+            let (cap_font, half) = ((HEAD_FACE, geo.px(22.0), 400), geo.s(20.0) * geo.text);
+            let mut right = geo.x(arrow_right);
+            for key in values.iter().rev() {
+                let text_w = c.width(key, cap_font);
+                let wide = (text_w + geo.s(22.0)).max(2.0 * half);
+                let left = right - wide;
+                if left < label_end + geo.s(20.0) {
+                    break;
+                }
+                c.rect(left, mid - half, right, mid + half, if picked { INK } else { IVORY }, 1.0, true);
+                c.text(left + (wide - text_w) / 2.0, mid, key, cap_font, if picked { IVORY } else { INK });
+                right = left - geo.s(10.0);
+            }
+        }
         Control::Switch(on) => {
             // The word, then the switch at the right.
             let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
@@ -1970,7 +2103,12 @@ pub(super) mod tests {
     }
 
     fn sample(ask_reset: bool) -> View {
-        let lines = vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))];
+        let lines = vec![
+            Line::Heading("H".into()),
+            row("one", Control::Choice),
+            row("two", Control::Switch(true)),
+            row("three", Control::Keys),
+        ];
         View {
             layout: ListLayout::new(&lines, 1, 0.0),
             chinese: false,

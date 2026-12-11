@@ -153,6 +153,64 @@ struct Rebind {
     wait_release: bool,
 }
 
+/// The new look's key bindings tab waiting for the key to give a row.
+#[derive(Clone, Debug)]
+struct Waiting {
+    row: usize,
+    /// What was down when it began (the Enter that started it, or a key the
+    /// host reports as stuck): not taken until it has been up. `None` until
+    /// the first poll.
+    ignore: Option<Vec<u8>>,
+    since: Instant,
+}
+
+/// Waiting for a key gives up after this.
+const WAIT_FOR_KEY: Duration = Duration::from_secs(10);
+
+/// The key newly pressed since the wait began, of those `down` now.
+fn capture_step(ignore: &mut Option<Vec<u8>>, down: &[u8]) -> Option<u8> {
+    match ignore {
+        None => {
+            *ignore = Some(down.to_vec());
+            None
+        }
+        Some(held) => {
+            held.retain(|k| down.contains(k));
+            down.iter().copied().find(|k| !held.contains(k))
+        }
+    }
+}
+
+/// The foreground window is one of this process's.
+fn in_front() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut process = 0;
+    // SAFETY: plain queries; a null window gives process 0.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
+}
+
+/// The mouse's buttons, which the pads' and keyboard's lists do not hold.
+const MOUSE_VKS: [u8; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
+
+fn mouse_held() -> impl Iterator<Item = u8> {
+    MOUSE_VKS.into_iter().filter(|&vk| {
+        // SAFETY: a plain query.
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(vk)) < 0 }
+    })
+}
+
+/// Waits for a key for row `row` of `super::binds`.
+pub(super) fn wait_for_key(s: &mut State, row: usize) {
+    s.menu.waiting = Some(Waiting { row, ignore: None, since: Instant::now() });
+    mouse::set_capturing_rebind(true);
+}
+
+/// The row waiting for its key.
+pub(super) fn waiting_for_key(s: &State) -> Option<usize> {
+    s.menu.waiting.as_ref().map(|w| w.row)
+}
+
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
@@ -166,6 +224,7 @@ pub(super) struct Menu {
     edit: Option<usize>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
+    waiting: Option<Waiting>,
     /// Ignore navigation keys until the bound key is released after a rebind finishes.
     rebind_swallow: Option<Swallow>,
     /// After the import's file dialog closed: `(started, until)` — the menu and
@@ -411,6 +470,38 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         s.menu.held = held;
         return true;
     }
+    // The new look's key bindings: the next key or mouse button is the row's.
+    if s.menu.open
+        && let Some(mut w) = s.menu.waiting.take()
+    {
+        let mut down: Vec<u8> = raw_vks.to_vec();
+        down.extend(mouse::take_rebind_mouse_vk());
+        down.extend(mouse_held().filter(|vk| !down.contains(vk)).collect::<Vec<_>>());
+        let vk = capture_step(&mut w.ignore, &down);
+        // A pad's B leaves too.
+        let pad_back = vk.is_none() && held & !s.menu.held & BACK != 0;
+        s.menu.held = held;
+        // F10 closes the menu from here too; another window taking over, or
+        // too long a wait, ends it.
+        let leave = vk == Some(0x79);
+        let cancel = leave || vk == Some(0x1B) || pad_back || !in_front() || w.since.elapsed() > WAIT_FOR_KEY;
+        if vk.is_none() && !cancel {
+            s.menu.waiting = Some(w);
+            return true;
+        }
+        mouse::set_capturing_rebind(false);
+        if leave {
+            close(s);
+            return true;
+        }
+        s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
+        if !cancel && let Some(row) = super::binds::rows().get(w.row) {
+            s.menu.note = Some(super::binds::bind(row, vk.filter(|&vk| vk != 0x2E)));
+        }
+        show(s);
+        return true;
+    }
+
     // While listening for a keybind press, capture the next keyboard key.
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
@@ -538,6 +629,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         return true;
     }
     if !s.menu.open {
+        // A closed menu waits for no key.
+        s.menu.waiting = None;
         let snapshot = s.menu.swallow.as_ref().map(|sw| (sw.actions, sw.pad_buttons));
         let (block, expired_while_held) = post_close_step(&mut s.menu.swallow, held, pad_buttons, raw_vks, now);
         if expired_while_held && let Some((actions, sw_pad)) = snapshot {
@@ -1473,6 +1566,18 @@ mod page_name_tests {
 #[cfg(test)]
 mod release_tests {
     use super::*;
+
+    #[test]
+    fn only_a_key_pressed_after_the_wait_began_is_taken() {
+        let mut ignore = None;
+        // Enter still down, and a key stuck down for good.
+        assert_eq!(capture_step(&mut ignore, &[0x0D, 0xF3]), None);
+        assert_eq!(capture_step(&mut ignore, &[0x0D, 0xF3]), None);
+        assert_eq!(capture_step(&mut ignore, &[0xF3]), None);
+        // Enter again is a press of its own.
+        assert_eq!(capture_step(&mut ignore, &[0x0D, 0xF3]), Some(0x0D));
+        assert_eq!(capture_step(&mut ignore, &[0xF3, 0x57]), Some(0x57));
+    }
 
     #[test]
     fn keys_still_down_after_the_dialog_keep_the_menu_waiting() {

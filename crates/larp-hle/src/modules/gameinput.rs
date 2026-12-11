@@ -1105,6 +1105,15 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        if crate::native::enabled() {
+            crate::native::set_blocked(blocked);
+            crate::native::set_pad_buttons(
+                pads.iter().flatten().filter(|_| !blocked).map(|p| (p.buttons, p.left_trigger, p.right_trigger)),
+            );
+            crate::native::set_pad_sticks(
+                pads.iter().flatten().filter(|_| !blocked).map(|p| [p.left_x, p.left_y, p.right_x, p.right_y]),
+            );
+        }
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -2095,10 +2104,19 @@ mod host {
         }
     }
 
+    fn extended(vk: u8) -> bool {
+        crate::native::enabled()
+            && matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0x5D | 0x6F | 0xA3 | 0xA5)
+    }
+
     fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
         held.map(|vk| KeyState {
+            // MAPVK_VK_TO_VSC_EX leaves the 0xE0 prefix off the arrows, Home / End,
+            // Page Up / Down, Insert and Delete, which the title then reads as the
+            // numpad keys. GameInput reports them extended; so do we with native input.
             // SAFETY: plain query.
-            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }
+                | if extended(vk) { 0xE000 } else { 0 },
             virtual_key: vk,
             // shortcut: no characters (code point 0);
             // the title reads scan codes and virtual keys only.

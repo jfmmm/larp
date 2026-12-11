@@ -36,6 +36,7 @@ pub mod mousehook;
 pub mod screenfx;
 pub mod modules;
 pub mod inputnames;
+pub mod native;
 mod registry;
 pub mod playtime;
 pub mod rainrange;

@@ -150,6 +150,11 @@ fn log_choice(style: Option<Style>) {
     }
 }
 
+/// Whether the icon movie the title last loaded shows key caps.
+pub fn showing_key_caps() -> bool {
+    LOGGED.load(Ordering::Relaxed) == choice_code(Some(Style::KeyCaps))
+}
+
 /// Warnings logged once each, however often their cause comes back.
 #[derive(Clone, Copy, Debug)]
 enum Warning {
@@ -494,7 +499,9 @@ fn combined(
     base_movie: &'static [u8],
     looks: &[(Option<Style>, &[u8])],
 ) -> &'static [u8] {
-    let link_originals = LIVE_LINKAGE.load(Ordering::Acquire);
+    // Not with an icon added for every key (native input): those icons (numbers from 0x100) are only in the
+    // key caps' look, and the linked originals are built on the controller's, which has none of them.
+    let link_originals = LIVE_LINKAGE.load(Ordering::Acquire) && !super::EVERY_KEY.load(Ordering::Relaxed);
     // Linkage/export consumers must share the live class as well. Their
     // underlying geometry stays Xbox, so an AS3-less image consumer or a
     // refused transform cannot retain a keyboard snapshot.

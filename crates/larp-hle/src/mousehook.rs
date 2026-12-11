@@ -19,7 +19,7 @@
 //! prologue matches that build's bytes.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -70,6 +70,12 @@ static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
+/// Whether the title's look function is the one this hook is written for. Native input
+/// has no other camera, so it is not placed without it. Asked before [`install`].
+pub fn fits(base: usize) -> bool {
+    bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len()) == LOOK_PULL_PROLOGUE
+}
+
 fn parse_direct_camera(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()) {
         None => true,
@@ -83,6 +89,13 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
     mouse::mnk_enabled() && parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
 });
+
+/// Whether the mouse is to turn the camera directly. Always under native input: it has no
+/// emulated stick for `LARP_MOUSE_CAMERA=stick` to fall back on.
+fn wanted() -> bool {
+    *WANTED || crate::native::enabled()
+}
+
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
     std::env::var("LARP_MOUSE_CAMERA_SENS")
@@ -95,6 +108,32 @@ static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
 thread_local! {
     /// Calls of `look_pull` under way on this thread: `(real_ret, block)`.
     static LOOK_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether the title shows a menu or is paused (front end, a pause, a modal
+/// dialog, or no local player). From NativeKeyboardandMouse 22p. False unless
+/// the look hook is in, which checks the build.
+pub(crate) fn game_menu() -> bool {
+    const EXTRA_PAUSE: usize = 0x0745_3ed0;
+    const UI_MODAL_MGR: usize = 0x09e2_4df8;
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for the known build; these RVAs lie in its `.data`.
+    unsafe {
+        let byte = |rva: usize| ((base + rva) as *const u8).read_volatile();
+        if byte(UI_FRONTEND_ACTIVE) != 0 || byte(USER_PAUSE) != 0 || byte(MENU_PAUSE) != 0 || byte(SYS_PAUSE) != 0 {
+            return true;
+        }
+        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+            || ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0
+        {
+            return true;
+        }
+        let modal = ((base + UI_MODAL_MGR) as *const u64).read_unaligned();
+        ptr_ok(modal) && ((modal + 0x14) as *const u32).read_unaligned() != 0
+    }
 }
 
 fn now_us() -> u64 {
@@ -125,7 +164,8 @@ fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
 
 /// Whether the direct 1:1 mouse camera hook is installed (`LARP_MOUSE_CAMERA=direct`).
 pub fn active() -> bool {
-    BASE.load(Ordering::Acquire) != 0
+    // The hook alone (placed for native input's menu detection) is not a camera.
+    BASE.load(Ordering::Acquire) != 0 && wanted()
 }
 
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
@@ -136,7 +176,7 @@ pub fn refresh_radial_wheel_cache() -> bool {
     open
 }
 
-fn cached_radial_wheel_active() -> bool {
+pub(crate) fn cached_radial_wheel_active() -> bool {
     let last = RADIAL_WHEEL_CACHED_US.load(Ordering::Acquire);
     if last != 0 && now_us().saturating_sub(last) <= RADIAL_HINT_MAX_AGE_US {
         RADIAL_WHEEL_CACHED.load(Ordering::Relaxed)
@@ -145,9 +185,39 @@ fn cached_radial_wheel_active() -> bool {
     }
 }
 
+/// When the mouse last moved (µs since [`START`]) and its direction (a unit vector, x right,
+/// y down), for [`look_push`].
+static MOVED_US: AtomicU64 = AtomicU64::new(0);
+static MOVED_DIR: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// How long after the mouse moved the title sees the stick pushed.
+const PUSH_US: u64 = 100_000;
+/// The stick last sent to the title was [`look_push`]'s. Asking the clock again when the look is
+/// computed is not enough: the push could end in between, and its whole turn went through (the
+/// camera jumped a few degrees as the mouse stopped).
+pub(crate) static PUSH_SENT: AtomicBool = AtomicBool::new(false);
+
+/// Native input, mouse look: the stick push the title sees while the mouse turns the camera,
+/// as the stick's direction. The title's assists (the pull toward a marker) let go when
+/// the stick is pushed; the look itself is the mouse's, the title's own is dropped
+/// (`look_returned`).
+pub fn look_push() -> Option<[f32; 2]> {
+    if !crate::native::enabled() {
+        return None;
+    }
+    let at = MOVED_US.load(Ordering::Relaxed);
+    (at != 0 && now_us().saturating_sub(at) < PUSH_US).then(|| std::array::from_fn(|n| f32::from_bits(MOVED_DIR[n].load(Ordering::Relaxed))))
+}
+
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
+        // Only [`look_push`] reads these, and only with native input.
+        let len = if crate::native::enabled() { (dx as f32).hypot(dy as f32) } else { 0.0 };
+        if len > 0.0 {
+            MOVED_DIR[0].store((dx as f32 / len).to_bits(), Ordering::Relaxed);
+            MOVED_DIR[1].store((dy as f32 / len).to_bits(), Ordering::Relaxed);
+            MOVED_US.store(now_us(), Ordering::Relaxed);
+        }
         CAM_DX.fetch_add(dx, Ordering::Relaxed);
         CAM_DY.fetch_add(dy, Ordering::Relaxed);
     }
@@ -199,6 +269,98 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
     regs.ret = AFTER.load(Ordering::Relaxed) as u64;
 }
 
+/// The title's cached camera frame: the camera that was last picked,
+/// whichever it is, its forward vector at `+0x10`.
+const CAMERA_FRAME: usize = 0x0a02_cf40;
+
+/// The way the camera must face again after it left first person: the view it
+/// goes to is made anew, facing north.
+struct Turn {
+    heading: f32,
+    since: u64,
+    last: u64,
+}
+
+static TURN: std::sync::Mutex<Option<Turn>> = std::sync::Mutex::new(None);
+/// Time for the new camera to be the one the cached frame shows.
+const TURN_AFTER_US: u64 = 100_000;
+/// Between two turns, so the last one is in the frame before it is measured.
+const TURN_AGAIN_US: u64 = 100_000;
+const TURN_GIVE_UP_US: u64 = 1_000_000;
+/// Near enough, radians.
+const TURN_DONE: f32 = 0.03;
+
+/// The cached camera's heading (radians about +Z, 0 facing +Y,
+/// counter-clockwise positive), if the title has one.
+fn camera_heading() -> Option<f32> {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: the known build's `.data`, a camera frame of four-float vectors.
+    let [x, y] = unsafe { ((base + CAMERA_FRAME + 0x10) as *const [f32; 2]).read_unaligned() };
+    heading_of(x, y)
+}
+
+fn heading_of(x: f32, y: f32) -> Option<f32> {
+    let length = x.hypot(y);
+    (length.is_finite() && (1e-3..=1.5).contains(&length)).then(|| (-x).atan2(y))
+}
+
+/// The shortest turn from `from` to `to`, radians.
+fn turn_between(from: f32, to: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (to - from + PI).rem_euclid(TAU) - PI
+}
+
+/// Called as the view leaves first person, before the next camera is picked:
+/// keeps the way the player is looking.
+pub(crate) fn keep_heading() {
+    if let Some(heading) = camera_heading() {
+        let now = now_us();
+        *TURN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Turn { heading, since: now, last: now });
+    }
+}
+
+/// The heading change to add to this look call, if one is due.
+fn due_turn() -> Option<f32> {
+    let mut slot = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let turn = slot.as_mut()?;
+    let now = now_us();
+    if now.saturating_sub(turn.since) < TURN_AFTER_US || now.saturating_sub(turn.last) < TURN_AGAIN_US {
+        return None;
+    }
+    let facing = camera_heading()?;
+    let by = turn_between(facing, turn.heading);
+    if by.abs() < TURN_DONE || now.saturating_sub(turn.since) > TURN_GIVE_UP_US {
+        tracing::info!(wanted = turn.heading, facing, "camera heading after first person");
+        *slot = None;
+        return None;
+    }
+    turn.last = now;
+    tracing::info!(wanted = turn.heading, facing, by, "turning the camera back");
+    Some(by)
+}
+
+/// Adds the due turn to the look block, as a stick that moved.
+///
+/// # Safety
+/// `block` is the live look block whose callee just returned.
+unsafe fn turn_back(block: u64) {
+    let Some(by) = due_turn() else { return };
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: the caller's block; the engine time is in the known build's `.data`.
+    unsafe {
+        let heading = block as *mut f32;
+        let now = heading.read_unaligned();
+        heading.write_unaligned(if now.is_finite() { now + by } else { by });
+        let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+        ((block + 0x8c) as *mut f32).write_unaligned(1.0);
+        ((block + 0x90) as *mut u32).write_unaligned(now_ms);
+        ((block + 0x94) as *mut u8).write(1);
+    }
+}
+
 unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
         crate::hook_return_lost("the mouse look hook (mousehook)");
@@ -206,18 +368,41 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
+    // Native input points the wheel with the right stick's own sources, which the
+    // title's look reads too: no look while the wheel is up.
+    if crate::native::enabled() && cached_radial_wheel_active() {
+        // SAFETY: the look block the function just filled.
+        unsafe { (block as *mut [f32; 2]).write_unaligned([0.0; 2]) };
+    }
+
+    // The hook is also in for native input's menu detection ([`game_menu`]): if native input
+    // was then not placed and no direct camera was asked for, the title's look stays as it is.
+    if !wanted() {
+        return;
+    }
+
+    // Only native input asks for a turn ([`keep_heading`]).
+    if crate::native::enabled() {
+        // SAFETY: the look block the function just filled.
+        unsafe { turn_back(block) };
+    }
     if !mouse::mouse_captured() {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
-    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
+    if cached_radial_wheel_active() || crate::native::delta_pointing() || mouse::right_stick_mouse_active() {
         clear_motion();
         // Keep `LAST_LOOK_US` fresh while the title is actively calling `look_pull`
         // so releasing Alt / drag / radial wheel hands back directly to `camera_live()`
         // without a 1-poll fallback into `smooth_mouse_stick`.
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
+    }
+    // The stick pushed for the title's assists ([`look_push`]) turns nothing: the mouse does.
+    if PUSH_SENT.load(Ordering::Relaxed) || look_push().is_some() {
+        // SAFETY: the look block the function just filled.
+        unsafe { (block as *mut [f32; 2]).write_unaligned([0.0; 2]) };
     }
     let (dx, dy) = take_motion(block as usize);
     if dx == 0 && dy == 0 {
@@ -343,7 +528,8 @@ pub fn is_radial_wheel_active() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !*WANTED {
+    // Native input needs the hook too (menu detection).
+    if !*WANTED && !crate::native::requested() {
         return;
     }
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
@@ -379,7 +565,19 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{heading_of, parse_direct_camera, turn_between};
+
+    #[test]
+    fn turns_the_short_way_between_headings() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        // North is +Y; east is +X, a quarter turn clockwise.
+        assert_eq!(heading_of(0.0, 1.0), Some(0.0));
+        assert!((heading_of(1.0, 0.0).unwrap() + FRAC_PI_2).abs() < 1e-5);
+        assert_eq!(heading_of(0.0, 0.0), None);
+        assert!((turn_between(0.0, FRAC_PI_2) - FRAC_PI_2).abs() < 1e-5);
+        // Across the back, not all the way round.
+        assert!((turn_between(PI - 0.1, -PI + 0.1) - 0.2).abs() < 1e-5);
+    }
 
     /// The HUD names hash to the values the title's HUD manager keys by.
     #[test]

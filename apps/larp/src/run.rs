@@ -140,6 +140,10 @@ pub fn run(
         return Ok(());
     }
 
+    // Native keyboard and mouse (`LARP_NATIVE_INPUT=1`). Before the prompts and every
+    // other check of `larp_hle::native::enabled()`: it decides, once, whether native
+    // input is on (asked for and placed); on any failure the regular path runs.
+    crate::native_input::install(&hash, image.base());
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
     //   LARP_PROMPTS=auto (default):
@@ -191,8 +195,12 @@ pub fn run(
             if styles.contains(&Style::KeyCaps)
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
+                let native = crate::native_input::prompt_keys();
+                if native.is_some() {
+                    larp_game::prompts::add_icons_for_every_key();
+                }
                 larp_game::prompts::use_bound_keys(
-                    larp_hle::modules::gameinput::mouse::bound_keys(),
+                    native.unwrap_or_else(larp_hle::modules::gameinput::mouse::bound_keys),
                 );
             }
 
