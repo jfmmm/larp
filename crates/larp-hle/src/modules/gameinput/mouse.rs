@@ -4163,6 +4163,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             (map.left_shoulder || tab_left, LEFT_SHOULDER),
             (map.right_shoulder || tab_right, RIGHT_SHOULDER),
             (crate::native::close_aim(), RIGHT_STICK),
+            (crate::native::horn(), LEFT_STICK),
         ] {
             if pressed {
                 pad.buttons |= bit;
